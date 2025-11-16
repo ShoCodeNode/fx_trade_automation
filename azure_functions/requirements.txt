@@ -1,0 +1,21 @@
+# Azure Functions specific requirements
+azure-functions==1.21.0
+azure-functions-worker==1.0.0b4
+
+# OANDA API
+oandapyV20==0.6.3
+requests==2.31.0
+
+# Database
+azure-sql-db==0.1.0
+pyodbc==5.0.1
+sqlalchemy==2.0.23
+
+# Data processing
+pandas==2.1.4
+numpy==1.24.4
+
+# Utilities
+python-dotenv==1.0.0
+logging-azure-rest==1.0.0
+datetime==5.4

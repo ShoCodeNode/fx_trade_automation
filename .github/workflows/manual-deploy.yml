@@ -1,0 +1,287 @@
+name: Manual Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment Environment'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - production
+        default: 'dev'
+      
+      deploy_infrastructure:
+        description: 'Deploy Infrastructure (Bicep templates)'
+        required: false
+        type: boolean
+        default: true
+      
+      deploy_functions:
+        description: 'Deploy Azure Functions'
+        required: false
+        type: boolean
+        default: true
+      
+      setup_database:
+        description: 'Setup Database Schema'
+        required: false
+        type: boolean
+        default: true
+      
+      train_models:
+        description: 'Train ML Models'
+        required: false
+        type: boolean
+        default: false
+      
+      confirmation:
+        description: 'Type "DEPLOY" to confirm deployment'
+        required: true
+        type: string
+
+env:
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  validate-input:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Validate Confirmation
+      run: |
+        if [ "${{ github.event.inputs.confirmation }}" != "DEPLOY" ]; then
+          echo "❌ Deployment not confirmed. Please type 'DEPLOY' to proceed."
+          exit 1
+        fi
+        echo "✅ Deployment confirmed for ${{ github.event.inputs.environment }} environment"
+
+  manual-deploy:
+    needs: validate-input
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Azure Login
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+    
+    # インフラストラクチャデプロイ
+    - name: Deploy Infrastructure
+      if: github.event.inputs.deploy_infrastructure == 'true'
+      id: infra-deploy
+      run: |
+        echo "🚀 Deploying infrastructure for ${{ github.event.inputs.environment }} environment"
+        
+        # パラメーターファイルを選択
+        if [ "${{ github.event.inputs.environment }}" = "production" ]; then
+          PARAM_FILE="prod.parameters.bicepparam"
+        else
+          PARAM_FILE="dev.parameters.bicepparam"
+        fi
+        
+        # Bicep テンプレートをデプロイ
+        az deployment group create \
+          --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} \
+          --template-file ./infrastructure/azure-resources.bicep \
+          --parameters @./infrastructure/$PARAM_FILE \
+          --parameters sqlAdminPassword="${{ secrets.SQL_ADMIN_PASSWORD }}" \
+          --name "manual-deploy-$(date +%Y%m%d-%H%M%S)"
+        
+        echo "✅ Infrastructure deployment completed"
+    
+    - name: Setup Python Environment
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+        cache: 'pip'
+    
+    - name: Install Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    # Azure Functions デプロイ
+    - name: Deploy Azure Functions
+      if: github.event.inputs.deploy_functions == 'true'
+      run: |
+        echo "🚀 Deploying Azure Functions"
+        
+        cd azure_functions
+        
+        # 依存関係をインストール
+        pip install -r requirements.txt --target="./.python_packages/lib/site-packages"
+        
+        # Functions をデプロイ
+        func azure functionapp publish ${{ secrets.AZURE_FUNCTIONAPP_NAME }} --python
+        
+        echo "✅ Azure Functions deployment completed"
+      env:
+        AZURE_FUNCTIONS_CORE_TOOLS_TELEMETRY_OPTOUT: 1
+    
+    # データベースセットアップ
+    - name: Setup Database
+      if: github.event.inputs.setup_database == 'true'
+      run: |
+        echo "🗄️ Setting up database schema"
+        
+        python -c "
+        import sys
+        sys.path.append('.')
+        from src.database import db_manager
+        
+        print('Connecting to database...')
+        if db_manager.connect():
+            print('Creating tables...')
+            db_manager.create_tables()
+            print('✅ Database schema created successfully')
+            db_manager.close_connection()
+        else:
+            print('❌ Failed to connect to database')
+            sys.exit(1)
+        "
+      env:
+        AZURE_SQL_CONNECTION_STRING: ${{ secrets.AZURE_SQL_CONNECTION_STRING }}
+    
+    # 初期データ収集とモデル訓練
+    - name: Collect Initial Data and Train Models
+      if: github.event.inputs.train_models == 'true'
+      run: |
+        echo "📊 Collecting initial data and training models"
+        
+        # 初期データ収集
+        python -c "
+        import sys
+        sys.path.append('.')
+        from src.oanda_client import oanda_client
+        from src.database import db_manager
+        
+        currency_pairs = ['EUR_USD', 'GBP_USD', 'USD_JPY', 'USD_CHF', 'AUD_USD']
+        granularities = ['M15', 'H1', 'H4', 'D']
+        
+        print('Collecting initial training data...')
+        collected_data = oanda_client.collect_data_for_instruments(
+            instruments_list=currency_pairs,
+            granularities=granularities,
+            count=1500
+        )
+        
+        if collected_data and db_manager.connect():
+            success = db_manager.insert_forex_data(collected_data)
+            if success:
+                print(f'✅ Initial data collected: {len(collected_data)} records')
+            db_manager.close_connection()
+        else:
+            print('❌ Failed to collect initial data')
+            sys.exit(1)
+        "
+        
+        # モデル訓練
+        echo "🤖 Training ML models"
+        python train_models.py --mode train
+        
+        # 訓練済みモデルをAzure Storageにアップロード
+        echo "📤 Uploading trained models to Azure Storage"
+        az storage blob upload-batch \
+          --destination models \
+          --source ml_engine/models/ \
+          --account-name ${{ secrets.AZURE_STORAGE_ACCOUNT }} \
+          --account-key ${{ secrets.AZURE_STORAGE_KEY }} \
+          --overwrite
+        
+        echo "✅ Model training and upload completed"
+      env:
+        OANDA_API_KEY: ${{ secrets.OANDA_API_KEY }}
+        OANDA_ACCOUNT_ID: ${{ secrets.OANDA_ACCOUNT_ID }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        AZURE_SQL_CONNECTION_STRING: ${{ secrets.AZURE_SQL_CONNECTION_STRING }}
+    
+    # システム動作確認
+    - name: System Health Check
+      run: |
+        echo "🔍 Performing system health check"
+        
+        # 基本的な動作確認
+        python -c "
+        import sys
+        import asyncio
+        sys.path.append('.')
+        
+        async def health_check():
+            from src.database import db_manager
+            from src.oanda_client import oanda_client
+            
+            # データベース接続テスト
+            print('Testing database connection...')
+            if db_manager.connect():
+                print('✅ Database connection successful')
+                db_manager.close_connection()
+            else:
+                print('❌ Database connection failed')
+                return False
+            
+            # OANDA API接続テスト
+            print('Testing OANDA API connection...')
+            if oanda_client.test_connection():
+                print('✅ OANDA API connection successful')
+            else:
+                print('❌ OANDA API connection failed')
+                return False
+            
+            # 予測エンジンテスト
+            try:
+                from ml_engine.prediction_engine import prediction_engine
+                print('Testing prediction engine...')
+                result = await prediction_engine.generate_comprehensive_prediction('EUR_USD', 'H1')
+                if 'error' not in result:
+                    print('✅ Prediction engine working correctly')
+                else:
+                    print(f'❌ Prediction engine error: {result[\"error\"]}')
+                    return False
+            except Exception as e:
+                print(f'❌ Prediction engine test failed: {str(e)}')
+                return False
+            
+            return True
+        
+        success = asyncio.run(health_check())
+        if not success:
+            sys.exit(1)
+        "
+      env:
+        OANDA_API_KEY: ${{ secrets.OANDA_API_KEY }}
+        OANDA_ACCOUNT_ID: ${{ secrets.OANDA_ACCOUNT_ID }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        AZURE_SQL_CONNECTION_STRING: ${{ secrets.AZURE_SQL_CONNECTION_STRING }}
+    
+    # デプロイ完了通知
+    - name: Deployment Summary
+      if: always()
+      run: |
+        echo "## 🚀 Manual Deployment Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Environment:** ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Timestamp:** $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+        echo "**Deployed by:** ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Commit:** ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "### Components Deployed" >> $GITHUB_STEP_SUMMARY
+        echo "- **Infrastructure:** ${{ github.event.inputs.deploy_infrastructure }}" >> $GITHUB_STEP_SUMMARY
+        echo "- **Azure Functions:** ${{ github.event.inputs.deploy_functions }}" >> $GITHUB_STEP_SUMMARY
+        echo "- **Database Setup:** ${{ github.event.inputs.setup_database }}" >> $GITHUB_STEP_SUMMARY
+        echo "- **ML Model Training:** ${{ github.event.inputs.train_models }}" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        
+        # Azure リソースの情報を取得
+        echo "### Azure Resources" >> $GITHUB_STEP_SUMMARY
+        echo "```" >> $GITHUB_STEP_SUMMARY
+        az resource list --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} --output table >> $GITHUB_STEP_SUMMARY
+        echo "```" >> $GITHUB_STEP_SUMMARY
+        
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "🎉 **Deployment completed successfully!**" >> $GITHUB_STEP_SUMMARY

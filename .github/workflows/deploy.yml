@@ -1,0 +1,316 @@
+name: Deploy FX Trading System
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      deploy_environment:
+        description: 'Deployment environment'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+        - staging
+        - production
+      train_models:
+        description: 'Train ML models after deployment'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  PYTHON_VERSION: '3.11'
+  NODE_VERSION: '18'
+  AZURE_FUNCTIONAPP_NAME: 'fx-trading-functions'
+  AZURE_FUNCTIONAPP_PACKAGE_PATH: './azure_functions'
+
+jobs:
+  # テスト段階
+  test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+        cache: 'pip'
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install pytest pytest-cov pytest-asyncio
+    
+    - name: Create test environment file
+      run: |
+        cp config/.env.example config/.env
+        # テスト用の設定値を設定
+        echo "OANDA_API_KEY=${{ secrets.TEST_OANDA_API_KEY }}" >> config/.env
+        echo "OANDA_ACCOUNT_ID=${{ secrets.TEST_OANDA_ACCOUNT_ID }}" >> config/.env
+        echo "GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}" >> config/.env
+        echo "LOG_LEVEL=DEBUG" >> config/.env
+    
+    - name: Run unit tests
+      run: |
+        python -m pytest tests/ -v --cov=src --cov-report=xml --cov-report=html
+    
+    - name: Run system tests
+      run: |
+        python test_system.py
+      env:
+        OANDA_API_KEY: ${{ secrets.TEST_OANDA_API_KEY }}
+        OANDA_ACCOUNT_ID: ${{ secrets.TEST_OANDA_ACCOUNT_ID }}
+    
+    - name: Upload test coverage
+      uses: codecov/codecov-action@v3
+      if: always()
+      with:
+        files: ./coverage.xml
+        flags: unittests
+
+  # セキュリティチェック
+  security:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install security tools
+      run: |
+        pip install bandit safety
+    
+    - name: Run Bandit security linter
+      run: |
+        bandit -r src/ ml_engine/ mt5_connector/ -f json -o bandit-report.json
+      continue-on-error: true
+    
+    - name: Check dependencies for vulnerabilities
+      run: |
+        safety check --json --output safety-report.json
+      continue-on-error: true
+    
+    - name: Upload security reports
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: security-reports
+        path: |
+          bandit-report.json
+          safety-report.json
+
+  # Azure リソース デプロイ
+  deploy-infrastructure:
+    needs: [test, security]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    
+    outputs:
+      function-app-name: ${{ steps.deploy.outputs.functionAppName }}
+      sql-server-name: ${{ steps.deploy.outputs.sqlServerName }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Azure Login
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+    
+    - name: Deploy Azure Resources
+      id: deploy
+      uses: azure/arm-deploy@v1
+      with:
+        subscriptionId: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        resourceGroupName: ${{ secrets.AZURE_RESOURCE_GROUP }}
+        template: ./infrastructure/azure-resources.bicep
+        parameters: |
+          functionAppName=${{ env.AZURE_FUNCTIONAPP_NAME }}
+          environment=${{ github.event.inputs.deploy_environment || 'staging' }}
+          sqlAdminPassword=${{ secrets.SQL_ADMIN_PASSWORD }}
+    
+    - name: Configure App Settings
+      run: |
+        az functionapp config appsettings set \
+          --name ${{ env.AZURE_FUNCTIONAPP_NAME }} \
+          --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }} \
+          --settings \
+            OANDA_API_KEY="${{ secrets.OANDA_API_KEY }}" \
+            OANDA_ACCOUNT_ID="${{ secrets.OANDA_ACCOUNT_ID }}" \
+            GITHUB_TOKEN="${{ secrets.GITHUB_TOKEN }}" \
+            AZURE_SQL_CONNECTION_STRING="${{ secrets.AZURE_SQL_CONNECTION_STRING }}"
+
+  # Azure Functions デプロイ
+  deploy-functions:
+    needs: [deploy-infrastructure]
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+        cache-dependency-path: ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}/package*.json
+    
+    - name: Install Azure Functions Core Tools
+      run: |
+        npm install -g azure-functions-core-tools@4 --unsafe-perm true
+    
+    - name: Prepare Functions Package
+      run: |
+        cd ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}
+        pip install -r requirements.txt --target="./.python_packages/lib/site-packages"
+    
+    - name: Azure Login
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+    
+    - name: Deploy Azure Functions
+      uses: Azure/functions-action@v1
+      with:
+        app-name: ${{ needs.deploy-infrastructure.outputs.function-app-name }}
+        package: ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}
+        python-version: ${{ env.PYTHON_VERSION }}
+
+  # データベース セットアップ
+  setup-database:
+    needs: [deploy-infrastructure]
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        pip install -r requirements.txt
+    
+    - name: Setup Database Schema
+      run: |
+        python -c "
+        import sys
+        sys.path.append('.')
+        from src.database import db_manager
+        if db_manager.connect():
+            db_manager.create_tables()
+            print('Database schema created successfully')
+        else:
+            print('Failed to connect to database')
+            sys.exit(1)
+        "
+      env:
+        AZURE_SQL_CONNECTION_STRING: ${{ secrets.AZURE_SQL_CONNECTION_STRING }}
+
+  # 機械学習モデル トレーニング
+  train-models:
+    needs: [deploy-functions, setup-database]
+    runs-on: ubuntu-latest
+    if: github.event.inputs.train_models == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'push')
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        pip install -r requirements.txt
+    
+    - name: Download training data
+      run: |
+        python -c "
+        import sys
+        sys.path.append('.')
+        from src.oanda_client import oanda_client
+        from src.database import db_manager
+        
+        # 訓練用データを収集
+        collected_data = oanda_client.collect_data_for_instruments(
+            instruments_list=['EUR_USD', 'GBP_USD', 'USD_JPY'],
+            granularities=['H1', 'H4'],
+            count=1000
+        )
+        
+        if collected_data and db_manager.connect():
+            db_manager.insert_forex_data(collected_data)
+            print(f'Training data collected: {len(collected_data)} records')
+        "
+      env:
+        OANDA_API_KEY: ${{ secrets.OANDA_API_KEY }}
+        OANDA_ACCOUNT_ID: ${{ secrets.OANDA_ACCOUNT_ID }}
+        AZURE_SQL_CONNECTION_STRING: ${{ secrets.AZURE_SQL_CONNECTION_STRING }}
+    
+    - name: Train ML Models
+      run: |
+        python train_models.py --mode train
+      env:
+        AZURE_SQL_CONNECTION_STRING: ${{ secrets.AZURE_SQL_CONNECTION_STRING }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Upload trained models
+      uses: actions/upload-artifact@v3
+      with:
+        name: trained-models
+        path: ml_engine/models/
+    
+    - name: Deploy models to Azure Storage
+      run: |
+        az storage blob upload-batch \
+          --destination models \
+          --source ml_engine/models/ \
+          --account-name ${{ secrets.AZURE_STORAGE_ACCOUNT }} \
+          --account-key ${{ secrets.AZURE_STORAGE_KEY }}
+
+  # デプロイメント通知
+  notify:
+    needs: [deploy-functions, setup-database, train-models]
+    runs-on: ubuntu-latest
+    if: always()
+    
+    steps:
+    - name: Deployment Success Notification
+      if: ${{ needs.deploy-functions.result == 'success' && needs.setup-database.result == 'success' }}
+      run: |
+        echo "🎉 FX Trading System deployed successfully!"
+        echo "Environment: ${{ github.event.inputs.deploy_environment || 'staging' }}"
+        echo "Functions App: ${{ needs.deploy-infrastructure.outputs.function-app-name }}"
+        echo "Commit: ${{ github.sha }}"
+    
+    - name: Deployment Failure Notification
+      if: ${{ needs.deploy-functions.result == 'failure' || needs.setup-database.result == 'failure' }}
+      run: |
+        echo "❌ FX Trading System deployment failed!"
+        echo "Please check the logs for details."
+        exit 1

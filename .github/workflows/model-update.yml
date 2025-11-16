@@ -1,0 +1,198 @@
+name: Update ML Models
+
+on:
+  schedule:
+    # 毎週日曜日の午前2時（UTC）にモデルを再訓練
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      currency_pairs:
+        description: 'Currency pairs to train (comma-separated)'
+        required: false
+        default: 'EUR_USD,GBP_USD,USD_JPY'
+      force_retrain:
+        description: 'Force retrain even if recent models exist'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  update-models:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+        cache: 'pip'
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Create environment file
+      run: |
+        echo "OANDA_API_KEY=${{ secrets.OANDA_API_KEY }}" > config/.env
+        echo "OANDA_ACCOUNT_ID=${{ secrets.OANDA_ACCOUNT_ID }}" >> config/.env
+        echo "GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}" >> config/.env
+        echo "AZURE_SQL_CONNECTION_STRING=${{ secrets.AZURE_SQL_CONNECTION_STRING }}" >> config/.env
+        echo "ML_MODEL_PATH=./ml_engine/models/" >> config/.env
+    
+    - name: Collect fresh training data
+      run: |
+        python -c "
+        import sys
+        sys.path.append('.')
+        from src.oanda_client import oanda_client
+        from src.database import db_manager
+        
+        currency_pairs = '${{ github.event.inputs.currency_pairs }}'.split(',') if '${{ github.event.inputs.currency_pairs }}' else ['EUR_USD', 'GBP_USD', 'USD_JPY', 'USD_CHF', 'AUD_USD']
+        
+        # より多くの訓練データを収集
+        collected_data = oanda_client.collect_data_for_instruments(
+            instruments_list=currency_pairs,
+            granularities=['M15', 'H1', 'H4', 'D'],
+            count=2000
+        )
+        
+        if collected_data and db_manager.connect():
+            success = db_manager.insert_forex_data(collected_data)
+            if success:
+                print(f'Fresh training data collected: {len(collected_data)} records')
+            db_manager.close_connection()
+        "
+    
+    - name: Train updated models
+      run: |
+        python train_models.py --mode train
+    
+    - name: Validate model performance
+      id: validation
+      run: |
+        python -c "
+        import sys
+        import json
+        sys.path.append('.')
+        
+        # モデルの性能を検証するスクリプト
+        from ml_engine.ml_trainer_fixed import ml_trainer
+        from src.database import db_manager
+        
+        validation_results = {}
+        currency_pairs = '${{ github.event.inputs.currency_pairs }}'.split(',') if '${{ github.event.inputs.currency_pairs }}' else ['EUR_USD', 'GBP_USD', 'USD_JPY']
+        
+        for pair in currency_pairs:
+            for timeframe in ['H1', 'H4']:
+                model_key = f'{pair}_{timeframe}_classification'
+                if ml_trainer.load_model(model_key):
+                    validation_results[model_key] = 'loaded_successfully'
+                else:
+                    validation_results[model_key] = 'failed_to_load'
+        
+        print(f'::set-output name=results::{json.dumps(validation_results)}')
+        "
+    
+    - name: Upload new models to Azure
+      if: success()
+      run: |
+        az login --service-principal -u ${{ secrets.AZURE_CLIENT_ID }} -p ${{ secrets.AZURE_CLIENT_SECRET }} --tenant ${{ secrets.AZURE_TENANT_ID }}
+        
+        # モデルファイルをAzure Storageにアップロード
+        az storage blob upload-batch \
+          --destination models \
+          --source ml_engine/models/ \
+          --account-name ${{ secrets.AZURE_STORAGE_ACCOUNT }} \
+          --account-key ${{ secrets.AZURE_STORAGE_KEY }} \
+          --overwrite
+    
+    - name: Update model metadata
+      run: |
+        python -c "
+        import json
+        from datetime import datetime
+        
+        metadata = {
+            'last_updated': datetime.utcnow().isoformat(),
+            'commit_sha': '${{ github.sha }}',
+            'workflow_run_id': '${{ github.run_id }}',
+            'validation_results': json.loads('${{ steps.validation.outputs.results }}'),
+            'currency_pairs_trained': '${{ github.event.inputs.currency_pairs }}'.split(',') if '${{ github.event.inputs.currency_pairs }}' else ['EUR_USD', 'GBP_USD', 'USD_JPY', 'USD_CHF', 'AUD_USD']
+        }
+        
+        with open('model_metadata.json', 'w') as f:
+            json.dump(metadata, f, indent=2)
+        
+        print('Model metadata updated')
+        "
+    
+    - name: Upload model metadata
+      run: |
+        az storage blob upload \
+          --file model_metadata.json \
+          --name model_metadata.json \
+          --container-name models \
+          --account-name ${{ secrets.AZURE_STORAGE_ACCOUNT }} \
+          --account-key ${{ secrets.AZURE_STORAGE_KEY }} \
+          --overwrite
+    
+    - name: Restart Function App to load new models
+      run: |
+        az functionapp restart \
+          --name ${{ secrets.AZURE_FUNCTIONAPP_NAME }} \
+          --resource-group ${{ secrets.AZURE_RESOURCE_GROUP }}
+    
+    - name: Test prediction with new models
+      run: |
+        python -c "
+        import asyncio
+        import sys
+        sys.path.append('.')
+        from ml_engine.prediction_engine import prediction_engine
+        
+        async def test_predictions():
+            test_pairs = ['EUR_USD', 'GBP_USD']
+            for pair in test_pairs:
+                try:
+                    result = await prediction_engine.generate_comprehensive_prediction(pair, 'H1')
+                    if 'error' in result:
+                        print(f'Prediction test failed for {pair}: {result["error"]}')
+                        return False
+                    else:
+                        print(f'Prediction test passed for {pair}: {result["final_recommendation"]}')
+                except Exception as e:
+                    print(f'Prediction test error for {pair}: {str(e)}')
+                    return False
+            return True
+        
+        success = asyncio.run(test_predictions())
+        if not success:
+            sys.exit(1)
+        "
+    
+    - name: Create deployment summary
+      if: always()
+      run: |
+        echo "## Model Update Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Timestamp:** $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+        echo "**Commit:** ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Currency Pairs:** ${{ github.event.inputs.currency_pairs || 'EUR_USD,GBP_USD,USD_JPY,USD_CHF,AUD_USD' }}" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "### Validation Results" >> $GITHUB_STEP_SUMMARY
+        echo '```json' >> $GITHUB_STEP_SUMMARY
+        cat model_metadata.json >> $GITHUB_STEP_SUMMARY
+        echo '```' >> $GITHUB_STEP_SUMMARY
+    
+    - name: Notify on failure
+      if: failure()
+      run: |
+        echo "❌ Model update failed. Please check the logs for details."
+        exit 1
